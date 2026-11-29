@@ -1,0 +1,124 @@
+# Compile Vencord avec WISE - Staff Tool et publie le résultat en "release".
+# Le système de mise à jour de Vencord des membres du staff lit ces releases.
+#
+# - à chaque modification du plugin (push sur main)
+# - toutes les 6 h, pour intégrer les nouvelles versions de Vencord
+# - à la main : onglet Actions → Build → Run workflow
+
+name: Build
+
+on:
+    push:
+        branches: [main]
+        paths-ignore: ["README.md", "install.ps1"]
+    schedule:
+        - cron: "23 */6 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: build
+    cancel-in-progress: false
+
+env:
+    FORCE_COLOR: true
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Récupérer le plugin
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  path: plugin
+
+            - name: Récupérer Vencord (dernière version)
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  repository: Vendicated/Vencord
+                  path: vencord
+                  persist-credentials: false
+
+            # Si Vencord a changé, on l'inscrit dans vencord-version.txt avec un commit :
+            # le numéro de version d'un build est toujours un commit de ce dépôt,
+            # ce dont le système de mise à jour de Vencord a besoin.
+            - name: Noter la version de Vencord
+              id: version
+              working-directory: plugin
+              run: |
+                  VENCORD_SHA=$(git -C ../vencord rev-parse --short=7 HEAD)
+                  if [ "$(cat vencord-version.txt 2>/dev/null)" != "$VENCORD_SHA" ]; then
+                      echo "$VENCORD_SHA" > vencord-version.txt
+                      git config user.name "github-actions[bot]"
+                      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                      git add vencord-version.txt
+                      git commit -m "Vencord $VENCORD_SHA"
+                      git push
+                  fi
+                  echo "build_id=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+                  echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+                  echo "vencord=$VENCORD_SHA" >> "$GITHUB_OUTPUT"
+
+            - name: Vérifier si cette version est déjà publiée
+              id: check
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  BUILD_ID: ${{ steps.version.outputs.build_id }}
+              run: |
+                  if gh release view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                      echo "Déjà publiée, rien à faire."
+                      echo "skip=true" >> "$GITHUB_OUTPUT"
+                  fi
+
+            - name: Ajouter le plugin à Vencord
+              if: steps.check.outputs.skip != 'true'
+              run: |
+                  mkdir -p vencord/src/userplugins/wiseStaffTool
+                  cp plugin/index.tsx vencord/src/userplugins/wiseStaffTool/
+
+            - name: Installer pnpm
+              if: steps.check.outputs.skip != 'true'
+              uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+              with:
+                  package_json_file: vencord/package.json
+
+            - name: Installer Node.js
+              if: steps.check.outputs.skip != 'true'
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 24
+                  cache: pnpm
+                  cache-dependency-path: vencord/pnpm-lock.yaml
+
+            - name: Compiler
+              if: steps.check.outputs.skip != 'true'
+              working-directory: vencord
+              env:
+                  # Le système de mise à jour de Vencord lira les releases de ce dépôt
+                  VENCORD_REMOTE: ${{ github.repository }}
+                  VENCORD_HASH: ${{ steps.version.outputs.build_id }}
+              run: |
+                  pnpm install --frozen-lockfile
+                  pnpm build --standalone
+
+            - name: Publier la release
+              if: steps.check.outputs.skip != 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  BUILD_ID: ${{ steps.version.outputs.build_id }}
+                  COMMIT: ${{ steps.version.outputs.commit }}
+                  VENCORD: ${{ steps.version.outputs.vencord }}
+              run: |
+                  NOTES="Dernier changement : $(git -C plugin log -1 --pretty=%s)
+                  Vencord : $VENCORD"
+                  # Le nom doit finir par le numéro de version : Vencord le compare au sien
+                  gh release create "$BUILD_ID" \
+                      vencord/dist/patcher.js vencord/dist/preload.js vencord/dist/renderer.js vencord/dist/renderer.css \
+                      --repo "$GITHUB_REPOSITORY" \
+                      --target "$COMMIT" \
+                      --title "WISE Staff Tool $BUILD_ID" \
+                      --notes "$NOTES" \
+                      --latest

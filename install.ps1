@@ -145,8 +145,8 @@ function Test-PatchedTo([string]$Dir) {
 function Install-RS {
     Install-Tool "git" "Git.Git" "Git"
     Install-Tool "node" "OpenJS.NodeJS.LTS" "Node.js"
-    $nodeMajor = [int]((& node -v).TrimStart("v").Split(".")[0])
-    if ($nodeMajor -lt 22) { throw "Node.js $nodeMajor est trop ancien (22 minimum). Mets-le à jour : winget upgrade OpenJS.NodeJS.LTS" }
+    $nodeVersion = [version]((& node -v).Trim().TrimStart("v"))
+    if ($nodeVersion -lt [version]"22.18.0") { throw "Node.js $nodeVersion est trop ancien (22.18 minimum). Mets-le à jour : winget upgrade OpenJS.NodeJS.LTS" }
 
     if (Test-Path (Join-Path $InstallDir ".git")) {
         Write-Step "Mise à jour de Vencord"

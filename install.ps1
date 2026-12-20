@@ -51,28 +51,43 @@ function Get-DiscordStubs {
         Sort-Object FullName
 }
 
-# Dossiers "dist" de Vencord vers lesquels pointent les Discord installés
-function Get-PatchedDistDirs {
-    $dirs = @()
+# Discord branchés sur Vencord : Name (Discord, DiscordPTB, DiscordCanary) et Dist (dossier "dist" chargé)
+function Get-PatchedDiscords {
     foreach ($stub in Get-DiscordStubs) {
         if ($stub.Length -gt 65536) { continue } # Discord non modifié
         $text = [IO.File]::ReadAllText($stub.FullName)
         $match = [regex]::Match($text, 'require\("(.+?)\\\\patcher\.js"\)')
-        if ($match.Success) { $dirs += $match.Groups[1].Value.Replace("\\", "\") }
+        if (-not $match.Success) { continue }
+        [pscustomobject]@{
+            Name = $stub.Directory.Parent.Parent.Name
+            Dist = $match.Groups[1].Value.Replace("\\", "\").TrimEnd("\")
+        }
     }
-    $dirs | Select-Object -Unique
 }
 
-function Restart-Discord {
+function Get-PatchedDistDirs {
+    Get-PatchedDiscords | Select-Object -ExpandProperty Dist -Unique
+}
+
+# Ferme les Discord branchés sur ces dossiers "dist" et renvoie ceux à rouvrir
+function Stop-Discord([string[]]$DistDirs) {
     if ($NoRestart) { return }
     Write-Step "Redémarrage de Discord"
-    $procs = Get-Process -Name "Discord" -ErrorAction SilentlyContinue
-    if ($procs) {
-        $procs | Stop-Process -Force
-        Start-Sleep -Seconds 2
+    $names = @(Get-PatchedDiscords | Where-Object { $DistDirs -contains $_.Dist } | Select-Object -ExpandProperty Name -Unique)
+    $running = @($names | Where-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue })
+    if ($running.Count -eq 0) { return $names | Select-Object -First 1 }
+    Get-Process -Name $running -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $running
+}
+
+# Ouvre Discord comme le fait son raccourci
+function Start-Discord([string[]]$Names) {
+    foreach ($name in $Names) {
+        $dir = Join-Path $env:LOCALAPPDATA $name
+        $launcher = @("$name.exe", "Update.exe") | ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($launcher) { Start-Process $launcher -ArgumentList "--processStart", "$name.exe" }
     }
-    $updater = Join-Path $env:LOCALAPPDATA "Discord\Update.exe"
-    if (Test-Path $updater) { Start-Process $updater -ArgumentList "--processStart", "Discord.exe" }
 }
 
 # ------------------------------------------------------------------ Staff
@@ -111,7 +126,7 @@ function Install-Staff {
         foreach ($file in $DistFiles) { Copy-Item -Path (Join-Path $tmp $file) -Destination (Join-Path $dist $file) -Force }
     }
 
-    Restart-Discord
+    Start-Discord @(Stop-Discord $distDirs)
 
     Write-Host ""
     Write-Host "WISE - Staff Tool est installé et activé." -ForegroundColor Green
@@ -135,11 +150,13 @@ function Install-Tool([string]$Command, [string]$WingetId, [string]$Label) {
 }
 
 function Test-PatchedTo([string]$Dir) {
-    $target = (Join-Path $Dir "dist").TrimEnd("\")
-    foreach ($dist in Get-PatchedDistDirs) {
-        if ($dist.TrimEnd("\") -eq $target) { return $true }
-    }
-    return $false
+    return @(Get-PatchedDistDirs) -contains (Join-Path $Dir "dist")
+}
+
+# Active un plugin dans les réglages de Vencord, sans toucher au reste
+function Enable-Plugin([string]$SettingsFile, [string]$Name) {
+    $enableJs = "const fs=require('fs'),path=require('path');const[f,...names]=process.argv.slice(1);let s={};if(fs.existsSync(f)){try{s=JSON.parse(fs.readFileSync(f,'utf8'))}catch(e){console.error('settings.json illisible, plugin a activer a la main');process.exit(0)}}s.plugins=s.plugins||{};let changed=false;for(const n of names){const e=s.plugins[n]||{};if(e.enabled!==true){e.enabled=true;s.plugins[n]=e;changed=true}}if(changed){fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(s,null,4))}"
+    Invoke-Native "node" @("-e", $enableJs, $SettingsFile, $Name) "L'activation du plugin"
 }
 
 function Install-RS {
@@ -166,23 +183,6 @@ function Install-RS {
         Invoke-Native "git" @("clone", "https://github.com/$RsRepo.git", $pluginDir) "Le téléchargement de WISE - RS Tool"
     }
 
-    # Première installation : reprendre les réglages et thèmes du Vencord actuel
-    $settingsFile = Join-Path $InstallDir "settings\settings.json"
-    if (-not (Test-Path $settingsFile)) {
-        foreach ($sub in @("settings", "themes")) {
-            $from = Join-Path $VencordDataDir $sub
-            if (Test-Path $from) {
-                Write-Step "Reprise de tes $sub Vencord"
-                New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir $sub) | Out-Null
-                Copy-Item -Path (Join-Path $from "*") -Destination (Join-Path $InstallDir $sub) -Recurse -Force
-            }
-        }
-    }
-
-    # Activer le plugin (sans toucher au reste des réglages)
-    $enableJs = "const fs=require('fs'),path=require('path');const[f,...names]=process.argv.slice(1);let s={};if(fs.existsSync(f)){try{s=JSON.parse(fs.readFileSync(f,'utf8'))}catch(e){console.error('settings.json illisible, plugin a activer a la main');process.exit(0)}}s.plugins=s.plugins||{};let changed=false;for(const n of names){const e=s.plugins[n]||{};if(e.enabled!==true){e.enabled=true;s.plugins[n]=e;changed=true}}if(changed){fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(s,null,4))}"
-    Invoke-Native "node" @("-e", $enableJs, $settingsFile, "WISE - RS Tool") "L'activation du plugin"
-
     Write-Step "Compilation (une à deux minutes)"
     Push-Location $InstallDir
     try {
@@ -194,12 +194,18 @@ function Install-RS {
             Write-Step "Branchement de Discord sur cette version"
             Write-Host "Choisis ton Discord dans la liste puis valide avec Entrée."
             Invoke-Native "node" @("scripts/runInstaller.mjs", "--", "--install") "Le branchement de Discord"
-        } else {
-            Restart-Discord
+            Start-Sleep -Seconds 3 # laisse s'ouvrir le Discord relancé par l'installateur
         }
     } finally {
         Pop-Location
     }
+
+    # L'installateur relance Discord avec VENCORD_USER_DATA_DIR : cette session lit les réglages de $InstallDir\settings.
+    # Ouvert normalement, Discord lit $VencordDataDir\settings : on y active le plugin, Discord fermé (sinon Vencord
+    # pourrait réécrire le fichier), puis on le rouvre normalement.
+    $discords = @(Stop-Discord @(Join-Path $InstallDir "dist"))
+    Enable-Plugin (Join-Path $VencordDataDir "settings\settings.json") "WISE - RS Tool"
+    Start-Discord $discords
 
     Write-Host ""
     Write-Host "WISE - RS Tool est installé et activé." -ForegroundColor Green
